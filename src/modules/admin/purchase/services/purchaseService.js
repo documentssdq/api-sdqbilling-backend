@@ -95,17 +95,29 @@ module.exports = {
       const fy = (customFinYear && typeof customFinYear === 'string' && customFinYear.trim() && customFinYear !== 'All')
         ? customFinYear.trim()
         : this.getFinancialYear(targetDate);
-      const prefix = `${basePrefix}/${fy}/`;
       const escaped = basePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`^${escaped}/${fy}/(\\d+)$`, 'i');
+      const escapedFy = fy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const newRegex = new RegExp(`^${escaped}/(\\d+)/${escapedFy}$`, 'i');
+      const legacyRegex = new RegExp(`^${escaped}/${escapedFy}/(\\d+)$`, 'i');
 
-      const matchingPurchases = await Purchase.find({
-        purchase_no: { $regex: `^${escaped}/${fy}/`, $options: 'i' },
-      }).select('purchase_no');
+      const [fyCount, fyRecords, matchingPrefixRecords] = await Promise.all([
+        Purchase.countDocuments({ fin_year: fy }),
+        Purchase.find({ fin_year: fy }).select('purchase_no').lean(),
+        Purchase.find({
+          $or: [
+            { purchase_no: { $regex: `^${escaped}/\\d+/${escapedFy}$`, $options: 'i' } },
+            { purchase_no: { $regex: `^${escaped}/${escapedFy}/\\d+$`, $options: 'i' } },
+          ],
+        })
+          .select('purchase_no')
+          .lean(),
+      ]);
 
       let maxSeq = 0;
-      for (const p of matchingPurchases) {
-        const match = p.purchase_no ? p.purchase_no.match(regex) : null;
+      for (const p of [...fyRecords, ...matchingPrefixRecords]) {
+        const match = p.purchase_no
+          ? p.purchase_no.match(newRegex) || p.purchase_no.match(legacyRegex)
+          : null;
         if (match && match[1]) {
           const num = parseInt(match[1], 10);
           if (!isNaN(num) && num > maxSeq) {
@@ -114,14 +126,21 @@ module.exports = {
         }
       }
 
-      return `${prefix}${maxSeq + 1}`;
+      let seq = Math.max(fyCount, maxSeq) + 1;
+      let candidate = `${basePrefix}/${String(seq).padStart(4, '0')}/${fy}`;
+      while (await Purchase.exists({ purchase_no: candidate })) {
+        seq += 1;
+        candidate = `${basePrefix}/${String(seq).padStart(4, '0')}/${fy}`;
+      }
+
+      return candidate;
     } catch (error) {
       logger.error('Error in getNextPurchaseNo:', error);
       const fy = (customFinYear && typeof customFinYear === 'string' && customFinYear.trim() && customFinYear !== 'All')
         ? customFinYear.trim()
         : this.getFinancialYear(targetDate);
       const basePrefix = (customPrefix ? String(customPrefix).trim() : 'BILL/P').replace(/\/+$/, '');
-      return `${basePrefix}/${fy}/1`;
+      return `${basePrefix}/0001/${fy}`;
     }
   },
 
@@ -195,7 +214,7 @@ module.exports = {
       const details = await PurchaseDetails.find({ purchase_id: id })
         .populate({
           path: 'service_id',
-          select: 'name category_id subcategory_id isActive',
+          select: 'name hsn_code description category_id subcategory_id isActive',
           populate: [
             { path: 'category_id', select: 'name' },
             { path: 'subcategory_id', select: 'name' },
@@ -363,7 +382,7 @@ module.exports = {
 
       // Check purchase_no or auto-generate
       if (!headerData.purchase_no || !headerData.purchase_no.trim()) {
-        headerData.purchase_no = await this.getNextPurchaseNo(headerData.invoice_date || new Date());
+        headerData.purchase_no = await this.getNextPurchaseNo(headerData.invoice_date || new Date(), headerData.fin_year);
       } else {
         headerData.purchase_no = headerData.purchase_no.trim();
         const existing = await Purchase.findOne({ purchase_no: headerData.purchase_no });

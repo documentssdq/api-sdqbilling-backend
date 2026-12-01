@@ -87,21 +87,30 @@ module.exports = {
       const fy = (customFinYear && typeof customFinYear === 'string' && customFinYear.trim() && customFinYear !== 'All')
         ? customFinYear.trim()
         : this.getFinancialYear(targetDate);
-      const prefix = `${basePrefix}/${fy}/`;
       const escaped = basePrefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      const regex = new RegExp(`^${escaped}/${fy}/(\\d+)$`, 'i');
+      const escapedFy = fy.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const newRegex = new RegExp(`^${escaped}/(\\d+)/${escapedFy}$`, 'i');
+      const legacyRegex = new RegExp(`^${escaped}/${escapedFy}/(\\d+)$`, 'i');
 
-      const matchingOrders = await Purchaseorder.find({
-        $or: [
-          { purchase_order_no: { $regex: `^${escaped}/${fy}/`, $options: 'i' } },
-          { purchase_no: { $regex: `^${escaped}/${fy}/`, $options: 'i' } },
-        ],
-      }).select('purchase_order_no purchase_no');
+      const [fyCount, fyRecords, matchingPrefixRecords] = await Promise.all([
+        Purchaseorder.countDocuments({ fin_year: fy }),
+        Purchaseorder.find({ fin_year: fy }).select('purchase_order_no purchase_no').lean(),
+        Purchaseorder.find({
+          $or: [
+            { purchase_order_no: { $regex: `^${escaped}/\\d+/${escapedFy}$`, $options: 'i' } },
+            { purchase_no: { $regex: `^${escaped}/\\d+/${escapedFy}$`, $options: 'i' } },
+            { purchase_order_no: { $regex: `^${escaped}/${escapedFy}/\\d+$`, $options: 'i' } },
+            { purchase_no: { $regex: `^${escaped}/${escapedFy}/\\d+$`, $options: 'i' } },
+          ],
+        })
+          .select('purchase_order_no purchase_no')
+          .lean(),
+      ]);
 
       let maxSeq = 0;
-      for (const p of matchingOrders) {
+      for (const p of [...fyRecords, ...matchingPrefixRecords]) {
         const no = p.purchase_order_no || p.purchase_no;
-        const match = no ? no.match(regex) : null;
+        const match = no ? no.match(newRegex) || no.match(legacyRegex) : null;
         if (match && match[1]) {
           const num = parseInt(match[1], 10);
           if (!isNaN(num) && num > maxSeq) {
@@ -110,14 +119,25 @@ module.exports = {
         }
       }
 
-      return `${prefix}${maxSeq + 1}`;
+      let seq = Math.max(fyCount, maxSeq) + 1;
+      let candidate = `${basePrefix}/${String(seq).padStart(4, '0')}/${fy}`;
+      while (
+        await Purchaseorder.exists({
+          $or: [{ purchase_order_no: candidate }, { purchase_no: candidate }],
+        })
+      ) {
+        seq += 1;
+        candidate = `${basePrefix}/${String(seq).padStart(4, '0')}/${fy}`;
+      }
+
+      return candidate;
     } catch (error) {
       logger.error('Error in getNextPurchaseorderNo:', error);
       const fy = (customFinYear && typeof customFinYear === 'string' && customFinYear.trim() && customFinYear !== 'All')
         ? customFinYear.trim()
         : this.getFinancialYear(targetDate);
       const basePrefix = (customPrefix ? String(customPrefix).trim() : 'PO').replace(/\/+$/, '');
-      return `${basePrefix}/${fy}/1`;
+      return `${basePrefix}/0001/${fy}`;
     }
   },
 
@@ -217,7 +237,7 @@ module.exports = {
       const details = await PurchaseorderDetails.find({ purchaseorder_id: id })
         .populate({
           path: 'service_id',
-          select: 'name category_id subcategory_id isActive',
+          select: 'name hsn_code description category_id subcategory_id isActive',
           populate: [
             { path: 'category_id', select: 'name' },
             { path: 'subcategory_id', select: 'name' },
